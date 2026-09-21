@@ -13,7 +13,7 @@ concurrency:
 
 jobs:
   scan:
-    runs-on: ubuntu-latest
+    runs-on: monkci-ubuntu-24.04-2
     timeout-minutes: 20
     steps:
       - name: Checkout
