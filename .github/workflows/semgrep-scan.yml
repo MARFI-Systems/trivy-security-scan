@@ -1,0 +1,132 @@
+name: Semgrep Code Scan
+
+on:
+  workflow_call: {}
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: semgrep-code-scan-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - name: Install Semgrep
+        run: pipx install "semgrep==1.188.0"
+
+      - name: Semgrep code scan (p/default)
+        run: |
+          semgrep scan \
+            --config p/default \
+            --metrics=off \
+            --json \
+            --output semgrep-report.json \
+            --exclude node_modules --exclude dist --exclude build --exclude .venv --exclude venv --exclude vendor --exclude .next \
+            .
+
+      - name: File or update Semgrep findings issue
+        if: always()
+        uses: actions/github-script@f28e40c7f34bde8b3046d885e986cb6290c5673b # v7
+        with:
+          script: |
+            const fs = require('fs');
+            const path = 'semgrep-report.json';
+            if (!fs.existsSync(path)) {
+              core.setFailed('Semgrep produced no report; see the scan step log.');
+              return;
+            }
+            let report;
+            try {
+              report = JSON.parse(fs.readFileSync(path, 'utf8'));
+            } catch (e) {
+              core.setFailed(`Could not parse ${path}: ${e.message}`);
+              return;
+            }
+
+            const rank = { ERROR: 0, WARNING: 1 };
+            const findings = (report.results || [])
+              .map(r => ({
+                severity: (r.extra && r.extra.severity) || 'INFO',
+                rule: r.check_id,
+                path: r.path,
+                line: r.start ? r.start.line : '',
+                message: ((r.extra && r.extra.message) || '').replace(/\s+/g, ' ').slice(0, 160),
+              }))
+              .filter(f => f.severity in rank)
+              .sort((a, b) => rank[a.severity] - rank[b.severity] || a.path.localeCompare(b.path));
+
+            const counts = { ERROR: 0, WARNING: 0 };
+            for (const f of findings) counts[f.severity]++;
+            const total = findings.length;
+
+            const { owner, repo } = context.repo;
+            const runUrl = `https://github.com/${owner}/${repo}/actions/runs/${context.runId}`;
+            const title = 'Semgrep Code Findings';
+
+            const existing = await github.rest.issues.listForRepo({
+              owner, repo, state: 'open', labels: 'semgrep', per_page: 50,
+            });
+            const trackingIssue = existing.data.find(i => i.title === title);
+
+            if (total === 0) {
+              if (trackingIssue) {
+                await github.rest.issues.createComment({
+                  owner, repo, issue_number: trackingIssue.number,
+                  body: `Latest scan (${runUrl}) found no ERROR/WARNING findings. Closing.`,
+                });
+                await github.rest.issues.update({
+                  owner, repo, issue_number: trackingIssue.number, state: 'closed',
+                });
+              }
+              core.info('No ERROR/WARNING Semgrep findings.');
+              return;
+            }
+
+            const labelNames = ['security', 'semgrep'];
+            if (counts.ERROR > 0) labelNames.push('severity:error');
+            const labelColors = { security: 'b60205', semgrep: '0e8a16', 'severity:error': 'd93f0b' };
+            for (const name of labelNames) {
+              try {
+                await github.rest.issues.getLabel({ owner, repo, name });
+              } catch (e) {
+                try {
+                  await github.rest.issues.createLabel({ owner, repo, name, color: labelColors[name] || 'ededed' });
+                } catch (e2) { /* race-safe: ignore if created concurrently */ }
+              }
+            }
+
+            const MAX_ROWS = 150;
+            const shown = findings.slice(0, MAX_ROWS);
+            const esc = s => String(s).replace(/\|/g, '\\|');
+            const rows = shown.map(f => `| ${f.severity} | ${esc(f.rule)} | ${esc(f.path)}:${f.line} | ${esc(f.message)} |`);
+            const table = ['| Severity | Rule | Location | Message |', '| --- | --- | --- | --- |', ...rows].join('\n');
+
+            const body = [
+              `**Automated Semgrep code scan** (ruleset \`p/default\`). Last run: ${new Date().toISOString()} · [workflow run](${runUrl})`,
+              '',
+              `Summary: ${counts.ERROR} Error, ${counts.WARNING} Warning.`,
+              '',
+              table,
+              total > MAX_ROWS ? `\n_Showing ${MAX_ROWS} of ${total}. Full results are in the workflow run log._` : '',
+              '',
+              'This issue is auto-updated on every scan and auto-closed when clean. Fix findings on a branch and open a PR; do not edit this issue body by hand.',
+            ].join('\n');
+
+            if (trackingIssue) {
+              await github.rest.issues.update({
+                owner, repo, issue_number: trackingIssue.number,
+                body, state: 'open', labels: labelNames,
+              });
+              core.info(`Updated issue #${trackingIssue.number}`);
+            } else {
+              const created = await github.rest.issues.create({ owner, repo, title, body, labels: labelNames });
+              core.info(`Created issue #${created.data.number}`);
+            }
