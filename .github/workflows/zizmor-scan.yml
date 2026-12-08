@@ -33,8 +33,15 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           set +e
-          "$RUNNER_TEMP/zizmor-venv/bin/zizmor" --format=json-v1 --no-exit-codes --persona=regular . > zizmor-report.json
+          zz="$RUNNER_TEMP/zizmor-venv/bin/zizmor"
+          "$zz" --format=json-v1 --no-exit-codes --persona=regular . > zizmor-report.json 2> "$RUNNER_TEMP/zizmor-stderr.txt"
           rc=$?
+          cat "$RUNNER_TEMP/zizmor-stderr.txt" >&2
+          if [ "$rc" -eq 1 ] && grep -q 'missing or you have no access' "$RUNNER_TEMP/zizmor-stderr.txt"; then
+            echo '::warning::An online audit could not read a private referenced repository with this job token; re-running with offline audits only.'
+            "$zz" --format=json-v1 --no-exit-codes --persona=regular --no-online-audits . > zizmor-report.json
+            rc=$?
+          fi
           set -e
           echo "zizmor exit code: $rc"
           if [ "$rc" -eq 3 ]; then
