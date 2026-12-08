@@ -26,3 +26,7 @@ jobs:
       contents: read
       issues: write
 ```
+
+## Secret scan (TruffleHog)
+
+`.github/workflows/secret-scan.yml` runs TruffleHog 3.100.1 (checksum-verified binary) over git history: the PR or push range on PRs/pushes, the full history on schedule/manual runs. Findings go to one issue titled "Secret Scan Findings" (labels `security`, `secret-scan`, assigned to dr-danny) with detector, file, line and commit only, never the secret value. The job fails when a verified live secret is found. Caller job: `uses: <owner>/trivy-security-scan/.github/workflows/secret-scan.yml@<commit-sha>` with `contents: read` and `issues: write`.
