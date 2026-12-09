@@ -46,7 +46,8 @@ jobs:
 
       - name: Build and scan every container image
         run: |
-          set -uo pipefail
+          # Actions runs this with bash -e; a failed build must fall through to the base-image scan, not end the step.
+          set +e -uo pipefail
           mkdir -p sbom
           : > image-coverage.tsv
           find . -maxdepth 4 -type f \( -name 'Dockerfile' -o -name 'Dockerfile.*' -o -name '*.Dockerfile' -o -name 'Containerfile' \) \
@@ -61,21 +62,21 @@ jobs:
             fi
             echo "::endgroup::"
             if [ -n "$built" ]; then
-              trivy image --quiet --scanners vuln,secret --severity CRITICAL,HIGH --ignore-unfixed --format json --output "trivy-image-$i.json" "$tag" \
-                && trivy image --quiet --format cyclonedx --output "sbom/image-$i.cdx.json" "$tag" \
+              trivy image --quiet --scanners vuln,secret --severity CRITICAL,HIGH --ignore-unfixed --format json --output "trivy-image-$i.json" "$tag" < /dev/null \
+                && trivy image --quiet --format cyclonedx --output "sbom/image-$i.cdx.json" "$tag" < /dev/null \
                 && printf '%s\tbuilt and scanned\t%s\n' "$df" "context $built" >> image-coverage.tsv \
                 || printf '%s\tbuilt, scan failed\t-\n' "$df" >> image-coverage.tsv
               docker image rm -f "$tag" > /dev/null 2>&1 || true
             else
-              stages=$(grep -iE '^[[:space:]]*FROM[[:space:]].*[[:space:]]AS[[:space:]]+' "$df" | awk '{print tolower($NF)}' | tr '\n' ' ')
-              bases=$(grep -iE '^[[:space:]]*FROM[[:space:]]' "$df" | awk '{for (k=2;k<=NF;k++) if ($k !~ /^--/) {print $k; break}}' | sort -u)
+              stages=$(grep -iE '^[[:space:]]*FROM[[:space:]].*[[:space:]]AS[[:space:]]+' "$df" | awk '{print tolower($NF)}' | tr '\n' ' ' || true)
+              bases=$(grep -iE '^[[:space:]]*FROM[[:space:]]' "$df" | awk '{for (k=2;k<=NF;k++) if ($k !~ /^--/) {print $k; break}}' | sort -u || true)
               scanned=""; j=0
               for b in $bases; do
                 lb=$(echo "$b" | tr 'A-Z' 'a-z')
                 case "$b" in *'$'*|scratch) continue;; esac
                 case " $stages " in *" $lb "*) continue;; esac
                 j=$((j+1))
-                if trivy image --quiet --scanners vuln --severity CRITICAL,HIGH --ignore-unfixed --format json --output "trivy-base-$i-$j.json" "$b"; then scanned="$scanned $b"; fi
+                if trivy image --quiet --scanners vuln --severity CRITICAL,HIGH --ignore-unfixed --format json --output "trivy-base-$i-$j.json" "$b" < /dev/null; then scanned="$scanned $b"; fi
               done
               if [ -n "$scanned" ]; then printf '%s\tbuild failed, base image scanned\t%s\n' "$df" "${scanned# }" >> image-coverage.tsv
               else printf '%s\tbuild failed, not scanned\t-\n' "$df" >> image-coverage.tsv; fi
