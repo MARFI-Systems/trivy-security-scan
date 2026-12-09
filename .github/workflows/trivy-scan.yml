@@ -145,10 +145,13 @@ jobs:
             const SEV = { CRITICAL: 'Critical', HIGH: 'High', MEDIUM: 'Moderate', LOW: 'Low' };
             const vulns = [], misconfigs = [], secrets = [];
             const seen = new Set();
+            const dfs = fs.existsSync('dockerfiles.txt') ? fs.readFileSync('dockerfiles.txt', 'utf8').split('\n').filter(Boolean) : [];
             for (const [file, report] of reports) {
-              const src = file === 'trivy-fs-report.json' ? 'repo' : (report.ArtifactName || file);
+              const mi = /^trivy-image-(\d+)\.json$/.exec(file), mb = /^trivy-base-(\d+)-\d+\.json$/.exec(file);
+              const src = mi ? `image from ${dfs[mi[1] - 1] || 'Dockerfile'}` : mb ? `base image ${report.ArtifactName} of ${dfs[mb[1] - 1] || 'Dockerfile'}` : 'repo';
               for (const result of (report.Results || [])) {
-                const target = src === 'repo' ? result.Target : `${src} › ${result.Target}`;
+                const inner = String(result.Target || '').replace(/^trivy-scan-target-\d+:ci\s*/, '').replace(/^\((.*)\)$/, '$1');
+                const target = src === 'repo' ? result.Target : `${src}: ${inner}`;
                 for (const v of (result.Vulnerabilities || [])) {
                   const key = `v|${target}|${v.PkgName}|${v.VulnerabilityID}`; if (seen.has(key)) continue; seen.add(key);
                   vulns.push({ sla: SEV[v.Severity] || 'High', slaKey: key, severity: v.Severity, pkg: v.PkgName, installed: v.InstalledVersion, fixed: v.FixedVersion || 'n/a', id: v.VulnerabilityID, target });
