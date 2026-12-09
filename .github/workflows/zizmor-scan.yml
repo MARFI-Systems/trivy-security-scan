@@ -58,6 +58,33 @@ jobs:
         with:
           script: |
             const fs = require('fs');
+            const crypto = require('crypto');
+
+            // SLA tracking: Critical 10d, High 30d, Moderate 90d, Low 180d from first detection (FedRAMP RA-5 timeframes, Critical tightened).
+            const SLA_DAYS = { Critical: 10, High: 30, Moderate: 90, Low: 180 };
+            const slaHash = s => crypto.createHash('sha1').update(String(s)).digest('hex').slice(0, 10);
+            function slaLoad(issue) {
+              const m = /<!-- sla-state:([A-Za-z0-9+/=]+) -->/.exec((issue && issue.body) || '');
+              const map = {};
+              if (m) { try { for (const [d, ks] of Object.entries(JSON.parse(Buffer.from(m[1], 'base64').toString('utf8')))) for (const k of ks.split(',')) if (k) map[k] = d; } catch (e) {} }
+              return { map, fallback: !m && issue ? String(issue.created_at).slice(0, 10) : null };
+            }
+            function slaApply(findings, prev) {
+              const now = Date.now(); const today = new Date().toISOString().slice(0, 10);
+              const byDate = {}; let overdue = 0, soon = 0;
+              for (const f of findings) {
+                const k = slaHash(f.slaKey);
+                const first = prev.map[k] || prev.fallback || today;
+                (byDate[first] = byDate[first] || new Set()).add(k);
+                const due = new Date(first + 'T00:00:00Z'); due.setUTCDate(due.getUTCDate() + SLA_DAYS[f.sla]);
+                f.left = Math.floor((due.getTime() - now) / 86400000);
+                f.due = f.left < 0 ? `**OVERDUE** ${due.toISOString().slice(0, 10)}` : `${due.toISOString().slice(0, 10)} (${f.left}d)`;
+                if (f.left < 0) overdue++; else if (f.left <= 7) soon++;
+              }
+              const st = {}; for (const [d, ks] of Object.entries(byDate)) st[d] = [...ks].join(',');
+              return { overdue, soon, marker: `<!-- sla-state:${Buffer.from(JSON.stringify(st)).toString('base64')} -->` };
+            }
+
             const path = 'zizmor-report.json';
             if (!fs.existsSync(path)) {
               core.setFailed('zizmor produced no report; see the scan step log.');
@@ -91,6 +118,7 @@ jobs:
                 message: String(f.desc || '').replace(/\s+/g, ' ').slice(0, 160),
               }))
               .filter(f => f.severity in rank)
+              .map(f => Object.assign(f, { sla: { High: 'High', Medium: 'Moderate', Low: 'Low' }[f.severity], slaKey: `${f.rule}|${f.where}` }))
               .sort((a, b) => rank[a.severity] - rank[b.severity] || a.where.localeCompare(b.where));
 
             const counts = { High: 0, Medium: 0, Low: 0 };
@@ -122,9 +150,14 @@ jobs:
               return;
             }
 
+            const sla = slaApply(findings, slaLoad(trackingIssue));
+            findings.sort((a, b) => a.left - b.left || rank[a.severity] - rank[b.severity] || a.where.localeCompare(b.where));
+            const issueRows = findings.slice(0, MAX_ROWS).map(f => `| ${f.severity} | ${f.due} | ${f.confidence} | [${esc(f.rule)}](https://docs.zizmor.sh/audits/#${f.rule}) | ${esc(f.where)} | ${esc(f.message)} |`);
+            const issueTable = ['| Severity | Due | Confidence | Audit | Location | Finding |', '| --- | --- | --- | --- | --- | --- |', ...issueRows].join('\n');
             const labelNames = ['security', 'zizmor'];
             if (counts.High > 0) labelNames.push('severity:high');
-            const labelColors = { security: 'b60205', zizmor: '5319e7', 'severity:high': 'd93f0b' };
+            if (sla.overdue > 0) labelNames.push('sla:overdue');
+            const labelColors = { security: 'b60205', zizmor: '5319e7', 'severity:high': 'd93f0b', 'sla:overdue': 'b60205' };
             for (const name of labelNames) {
               try { await github.rest.issues.getLabel({ owner, repo, name }); }
               catch (e) { try { await github.rest.issues.createLabel({ owner, repo, name, color: labelColors[name] || 'ededed' }); } catch (e2) {} }
@@ -134,11 +167,13 @@ jobs:
               `**Automated zizmor scan** of GitHub Actions workflows and actions (zizmor 1.33.1, regular persona). Last run: ${new Date().toISOString()} · [workflow run](${runUrl})`,
               '',
               summary,
+              `SLA: ${sla.overdue} overdue, ${sla.soon} due within 7 days. High 30 days, Medium 90 days, Low 180 days from first detection.`,
               '',
-              table,
+              issueTable,
               total > MAX_ROWS ? `\n_Showing ${MAX_ROWS} of ${total}. Full results are in the workflow run summary._` : '',
               '',
               'This issue is auto-updated on every default-branch scan and auto-closed when clean. Fix findings on a branch and open a PR; a justified exception can use a `# zizmor: ignore[audit]` comment.',
+              sla.marker,
             ].join('\n');
 
             if (trackingIssue) {

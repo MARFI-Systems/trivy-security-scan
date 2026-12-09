@@ -14,51 +14,89 @@ concurrency:
 jobs:
   scan:
     runs-on: monkci-ubuntu-24.04-2
-    timeout-minutes: 20
+    timeout-minutes: 60
     steps:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Install Trivy 0.77.0 (checksum-verified)
+        run: |
+          set -euo pipefail
+          V=0.77.0
+          mkdir -p "$RUNNER_TEMP/trivy"
+          curl -sSfL -o "$RUNNER_TEMP/trivy.tgz" "https://github.com/aquasecurity/trivy/releases/download/v${V}/trivy_${V}_Linux-64bit.tar.gz"
+          echo "c9504e6ff8184b91e8e7266c84ad8538f76347f1e5488e07cb083855883cd9a6  $RUNNER_TEMP/trivy.tgz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/trivy.tgz" -C "$RUNNER_TEMP/trivy" trivy
+          echo "$RUNNER_TEMP/trivy" >> "$GITHUB_PATH"
+          "$RUNNER_TEMP/trivy/trivy" --version
 
       - name: Trivy filesystem, dependency, IaC and secret scan
-        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
-        with:
-          scan-type: fs
-          scan-ref: '.'
-          scanners: 'vuln,misconfig,secret'
-          format: json
-          output: trivy-fs-report.json
-          severity: 'CRITICAL,HIGH'
-          exit-code: '0'
-          ignore-unfixed: true
-          skip-dirs: 'node_modules,dist,build,.venv,venv,vendor,.next,.git'
-
-      - name: Detect Dockerfile
-        id: docker_detect
         run: |
-          DF=$(find . -maxdepth 3 -type f -iname 'Dockerfile*' ! -path '*/node_modules/*' | head -n1)
-          if [ -n "$DF" ]; then
-            echo "found=true" >> "$GITHUB_OUTPUT"
-            echo "path=$DF" >> "$GITHUB_OUTPUT"
-          else
-            echo "found=false" >> "$GITHUB_OUTPUT"
-          fi
+          set -euo pipefail
+          trivy fs --quiet --scanners vuln,misconfig,secret --severity CRITICAL,HIGH --ignore-unfixed \
+            --skip-dirs node_modules,dist,build,.venv,venv,vendor,.next,.git \
+            --format json --output trivy-fs-report.json .
 
-      - name: Build image for container scan
-        if: steps.docker_detect.outputs.found == 'true'
-        continue-on-error: true
-        run: docker build -f "${{ steps.docker_detect.outputs.path }}" -t trivy-scan-target:ci .
+      - name: Build and scan every container image
+        run: |
+          set -uo pipefail
+          mkdir -p sbom
+          : > image-coverage.tsv
+          find . -maxdepth 4 -type f \( -name 'Dockerfile' -o -name 'Dockerfile.*' -o -name '*.Dockerfile' -o -name 'Containerfile' \) \
+            ! -name '*.dockerignore' ! -path '*/node_modules/*' ! -path './.git/*' | sed 's#^\./##' | sort | head -n 8 > dockerfiles.txt
+          if [ ! -s dockerfiles.txt ]; then echo 'No Dockerfiles found.'; exit 0; fi
+          i=0
+          while IFS= read -r df; do
+            i=$((i+1)); tag="trivy-scan-target-$i:ci"; ctx=$(dirname "$df"); built=""
+            echo "::group::Build $df"
+            if timeout 1200 docker build -q -f "$df" -t "$tag" "$ctx" < /dev/null; then built="$ctx"
+            elif [ "$ctx" != "." ] && timeout 1200 docker build -q -f "$df" -t "$tag" . < /dev/null; then built="."
+            fi
+            echo "::endgroup::"
+            if [ -n "$built" ]; then
+              trivy image --quiet --scanners vuln,secret --severity CRITICAL,HIGH --ignore-unfixed --format json --output "trivy-image-$i.json" "$tag" \
+                && trivy image --quiet --format cyclonedx --output "sbom/image-$i.cdx.json" "$tag" \
+                && printf '%s\tbuilt and scanned\t%s\n' "$df" "context $built" >> image-coverage.tsv \
+                || printf '%s\tbuilt, scan failed\t-\n' "$df" >> image-coverage.tsv
+              docker image rm -f "$tag" > /dev/null 2>&1 || true
+            else
+              stages=$(grep -iE '^[[:space:]]*FROM[[:space:]].*[[:space:]]AS[[:space:]]+' "$df" | awk '{print tolower($NF)}' | tr '\n' ' ')
+              bases=$(grep -iE '^[[:space:]]*FROM[[:space:]]' "$df" | awk '{for (k=2;k<=NF;k++) if ($k !~ /^--/) {print $k; break}}' | sort -u)
+              scanned=""; j=0
+              for b in $bases; do
+                lb=$(echo "$b" | tr 'A-Z' 'a-z')
+                case "$b" in *'$'*|scratch) continue;; esac
+                case " $stages " in *" $lb "*) continue;; esac
+                j=$((j+1))
+                if trivy image --quiet --scanners vuln --severity CRITICAL,HIGH --ignore-unfixed --format json --output "trivy-base-$i-$j.json" "$b"; then scanned="$scanned $b"; fi
+              done
+              if [ -n "$scanned" ]; then printf '%s\tbuild failed, base image scanned\t%s\n' "$df" "${scanned# }" >> image-coverage.tsv
+              else printf '%s\tbuild failed, not scanned\t-\n' "$df" >> image-coverage.tsv; fi
+            fi
+            docker builder prune -af > /dev/null 2>&1 || true
+          done < dockerfiles.txt
+          cat image-coverage.tsv
 
-      - name: Trivy container image scan
-        if: steps.docker_detect.outputs.found == 'true'
-        continue-on-error: true
-        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+      - name: Generate SBOM (CycloneDX)
+        run: |
+          set -euo pipefail
+          mkdir -p sbom
+          trivy fs --quiet --format cyclonedx --skip-dirs .git --output sbom/repository.cdx.json .
+          for f in sbom/*.cdx.json; do
+            n=$(python3 -c 'import json,sys; print(len(json.load(open(sys.argv[1])).get("components",[])))' "$f")
+            echo "- \`$f\`: $n components" >> "$GITHUB_STEP_SUMMARY"
+          done
+
+      - name: Upload SBOM
+        if: github.event_name != 'pull_request'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          image-ref: trivy-scan-target:ci
-          format: json
-          output: trivy-image-report.json
-          severity: 'CRITICAL,HIGH'
-          exit-code: '0'
-          ignore-unfixed: true
+          name: sbom-${{ github.sha }}
+          path: sbom/
+          retention-days: 90
+          if-no-files-found: warn
 
       - name: File or update Trivy findings issue
         if: always()
@@ -66,145 +104,138 @@ jobs:
         with:
           script: |
             const fs = require('fs');
+            const crypto = require('crypto');
+
+            // SLA tracking: Critical 10d, High 30d, Moderate 90d, Low 180d from first detection (FedRAMP RA-5 timeframes, Critical tightened).
+            const SLA_DAYS = { Critical: 10, High: 30, Moderate: 90, Low: 180 };
+            const slaHash = s => crypto.createHash('sha1').update(String(s)).digest('hex').slice(0, 10);
+            function slaLoad(issue) {
+              const m = /<!-- sla-state:([A-Za-z0-9+/=]+) -->/.exec((issue && issue.body) || '');
+              const map = {};
+              if (m) { try { for (const [d, ks] of Object.entries(JSON.parse(Buffer.from(m[1], 'base64').toString('utf8')))) for (const k of ks.split(',')) if (k) map[k] = d; } catch (e) {} }
+              return { map, fallback: !m && issue ? String(issue.created_at).slice(0, 10) : null };
+            }
+            function slaApply(findings, prev) {
+              const now = Date.now(); const today = new Date().toISOString().slice(0, 10);
+              const byDate = {}; let overdue = 0, soon = 0;
+              for (const f of findings) {
+                const k = slaHash(f.slaKey);
+                const first = prev.map[k] || prev.fallback || today;
+                (byDate[first] = byDate[first] || new Set()).add(k);
+                const due = new Date(first + 'T00:00:00Z'); due.setUTCDate(due.getUTCDate() + SLA_DAYS[f.sla]);
+                f.left = Math.floor((due.getTime() - now) / 86400000);
+                f.due = f.left < 0 ? `**OVERDUE** ${due.toISOString().slice(0, 10)}` : `${due.toISOString().slice(0, 10)} (${f.left}d)`;
+                if (f.left < 0) overdue++; else if (f.left <= 7) soon++;
+              }
+              const st = {}; for (const [d, ks] of Object.entries(byDate)) st[d] = [...ks].join(',');
+              return { overdue, soon, marker: `<!-- sla-state:${Buffer.from(JSON.stringify(st)).toString('base64')} -->` };
+            }
 
             function loadReport(path) {
               try {
                 if (!fs.existsSync(path)) return null;
                 const raw = fs.readFileSync(path, 'utf8').trim();
-                if (!raw) return null;
-                return JSON.parse(raw);
-              } catch (e) {
-                core.warning(`Could not parse ${path}: ${e.message}`);
-                return null;
-              }
+                return raw ? JSON.parse(raw) : null;
+              } catch (e) { core.warning(`Could not parse ${path}: ${e.message}`); return null; }
             }
+            const files = fs.readdirSync('.').filter(f => /^trivy-(fs-report|image-\d+|base-\d+-\d+)\.json$/.test(f)).sort();
+            const reports = files.map(f => [f, loadReport(f)]).filter(r => r[1]);
+            if (!reports.find(r => r[0] === 'trivy-fs-report.json')) { core.setFailed('Trivy filesystem scan produced no report; see the scan step log.'); return; }
 
-            const reports = [loadReport('trivy-fs-report.json'), loadReport('trivy-image-report.json')].filter(Boolean);
-
-            const vulns = [];
-            const misconfigs = [];
-            const secrets = [];
-
-            for (const report of reports) {
+            const SEV = { CRITICAL: 'Critical', HIGH: 'High', MEDIUM: 'Moderate', LOW: 'Low' };
+            const vulns = [], misconfigs = [], secrets = [];
+            const seen = new Set();
+            for (const [file, report] of reports) {
+              const src = file === 'trivy-fs-report.json' ? 'repo' : (report.ArtifactName || file);
               for (const result of (report.Results || [])) {
+                const target = src === 'repo' ? result.Target : `${src} › ${result.Target}`;
                 for (const v of (result.Vulnerabilities || [])) {
-                  vulns.push({
-                    severity: v.Severity,
-                    pkg: v.PkgName,
-                    installed: v.InstalledVersion,
-                    fixed: v.FixedVersion || 'n/a',
-                    id: v.VulnerabilityID,
-                    target: result.Target,
-                  });
+                  const key = `v|${target}|${v.PkgName}|${v.VulnerabilityID}`; if (seen.has(key)) continue; seen.add(key);
+                  vulns.push({ sla: SEV[v.Severity] || 'High', slaKey: key, severity: v.Severity, pkg: v.PkgName, installed: v.InstalledVersion, fixed: v.FixedVersion || 'n/a', id: v.VulnerabilityID, target });
                 }
                 for (const m of (result.Misconfigurations || [])) {
-                  misconfigs.push({
-                    severity: m.Severity,
-                    id: m.ID,
-                    title: m.Title,
-                    target: result.Target,
-                  });
+                  const key = `m|${target}|${m.ID}`; if (seen.has(key)) continue; seen.add(key);
+                  misconfigs.push({ sla: SEV[m.Severity] || 'High', slaKey: key, severity: m.Severity, id: m.ID, title: m.Title, target });
                 }
                 for (const s of (result.Secrets || [])) {
-                  secrets.push({
-                    severity: s.Severity,
-                    rule: s.RuleID,
-                    target: result.Target,
-                    line: s.StartLine,
-                  });
+                  const key = `s|${target}|${s.RuleID}|${s.StartLine}`; if (seen.has(key)) continue; seen.add(key);
+                  secrets.push({ sla: SEV[s.Severity] || 'High', slaKey: key, severity: s.Severity, rule: s.RuleID, target, line: s.StartLine });
                 }
               }
             }
 
-            const total = vulns.length + misconfigs.length + secrets.length;
+            const coverage = fs.existsSync('image-coverage.tsv') ? fs.readFileSync('image-coverage.tsv', 'utf8').split('\n').filter(Boolean).map(l => { const [df, status, detail] = l.split('\t'); return { df, status, detail }; }) : [];
+            const all = [...vulns, ...misconfigs, ...secrets];
+            const total = all.length;
             const sevCounts = { CRITICAL: 0, HIGH: 0 };
-            for (const item of [...vulns, ...misconfigs, ...secrets]) {
-              if (sevCounts[item.severity] !== undefined) sevCounts[item.severity]++;
-            }
+            for (const item of all) if (sevCounts[item.severity] !== undefined) sevCounts[item.severity]++;
 
             const { owner, repo } = context.repo;
             const runUrl = `https://github.com/${owner}/${repo}/actions/runs/${context.runId}`;
-            const title = 'Trivy Security Findings';
+            const esc = s => String(s).replace(/\|/g, '\\|');
+            const covTable = coverage.length ? ['| Dockerfile | Image scan | Detail |', '| --- | --- | --- |', ...coverage.map(c => `| ${esc(c.df)} | ${esc(c.status)} | ${esc(c.detail)} |`)].join('\n') : '_No Dockerfiles found._';
+            await core.summary.addRaw(`### Trivy\n\n${sevCounts.CRITICAL} Critical, ${sevCounts.HIGH} High.\n\n#### Container images\n\n${covTable}\n`).write();
 
-            const existing = await github.rest.issues.listForRepo({
-              owner, repo, state: 'open', labels: 'trivy', per_page: 50,
-            });
+            // Pull requests only report in the job summary; the tracking issue reflects the default branch.
+            if (context.eventName === 'pull_request' || context.eventName === 'pull_request_target') return;
+
+            const title = 'Trivy Security Findings';
+            const existing = await github.rest.issues.listForRepo({ owner, repo, state: 'open', labels: 'trivy', per_page: 50 });
             const trackingIssue = existing.data.find(i => i.title === title);
 
             if (total === 0) {
               if (trackingIssue) {
-                await github.rest.issues.createComment({
-                  owner, repo, issue_number: trackingIssue.number,
-                  body: `Latest scan (${runUrl}) found no CRITICAL/HIGH issues. Closing.`,
-                });
-                await github.rest.issues.update({
-                  owner, repo, issue_number: trackingIssue.number, state: 'closed',
-                });
+                await github.rest.issues.createComment({ owner, repo, issue_number: trackingIssue.number, body: `Latest scan (${runUrl}) found no CRITICAL/HIGH issues. Closing.` });
+                await github.rest.issues.update({ owner, repo, issue_number: trackingIssue.number, state: 'closed' });
               }
               core.info('No CRITICAL/HIGH Trivy findings.');
               return;
             }
 
+            const sla = slaApply(all, slaLoad(trackingIssue));
             const labelNames = ['security', 'trivy'];
             if (sevCounts.CRITICAL > 0) labelNames.push('severity:critical');
             if (sevCounts.HIGH > 0) labelNames.push('severity:high');
-
-            const labelColors = {
-              security: 'b60205', trivy: '5319e7',
-              'severity:critical': '7d0f0f', 'severity:high': 'd93f0b',
-            };
+            if (sla.overdue > 0) labelNames.push('sla:overdue');
+            const labelColors = { security: 'b60205', trivy: '5319e7', 'severity:critical': '7d0f0f', 'severity:high': 'd93f0b', 'sla:overdue': 'b60205' };
             for (const name of labelNames) {
-              try {
-                await github.rest.issues.getLabel({ owner, repo, name });
-              } catch (e) {
-                try {
-                  await github.rest.issues.createLabel({ owner, repo, name, color: labelColors[name] || 'ededed' });
-                } catch (e2) { /* race-safe: ignore if created concurrently */ }
-              }
+              try { await github.rest.issues.getLabel({ owner, repo, name }); }
+              catch (e) { try { await github.rest.issues.createLabel({ owner, repo, name, color: labelColors[name] || 'ededed' }); } catch (e2) {} }
             }
 
+            const MAX_ROWS = 100;
             function table(rows, cols) {
               if (rows.length === 0) return '_None_\n';
-              const header = `| ${cols.map(c => c.h).join(' | ')} |`;
-              const sep = `| ${cols.map(() => '---').join(' | ')} |`;
-              const body = rows.map(r => `| ${cols.map(c => String(r[c.k]).replace(/\|/g, '\\|')).join(' | ')} |`).join('\n');
-              return [header, sep, body].join('\n') + '\n';
+              rows = [...rows].sort((a, b) => a.left - b.left);
+              const out = [`| ${cols.map(c => c.h).join(' | ')} |`, `| ${cols.map(() => '---').join(' | ')} |`,
+                ...rows.slice(0, MAX_ROWS).map(r => `| ${cols.map(c => esc(r[c.k])).join(' | ')} |`)];
+              if (rows.length > MAX_ROWS) out.push(`\n_Showing ${MAX_ROWS} of ${rows.length}; full results are in the workflow run._`);
+              return out.join('\n') + '\n';
             }
 
             const body = [
               `**Automated Trivy scan.** Last run: ${new Date().toISOString()} · [workflow run](${runUrl})`,
               '',
-              `Summary: ${sevCounts.CRITICAL} Critical, ${sevCounts.HIGH} High (dependency/IaC/secret/image scan combined).`,
+              `Summary: ${sevCounts.CRITICAL} Critical, ${sevCounts.HIGH} High (dependencies, IaC, secrets and container images combined).`,
+              `SLA: ${sla.overdue} overdue, ${sla.soon} due within 7 days. Fix Critical within 10 days and High within 30 days of first detection.`,
               '',
               '## Vulnerabilities',
-              table(vulns, [
-                { h: 'Severity', k: 'severity' }, { h: 'Package', k: 'pkg' },
-                { h: 'Installed', k: 'installed' }, { h: 'Fixed', k: 'fixed' },
-                { h: 'CVE', k: 'id' }, { h: 'Target', k: 'target' },
-              ]),
+              table(vulns, [{ h: 'Severity', k: 'severity' }, { h: 'Due', k: 'due' }, { h: 'Package', k: 'pkg' }, { h: 'Installed', k: 'installed' }, { h: 'Fixed', k: 'fixed' }, { h: 'CVE', k: 'id' }, { h: 'Target', k: 'target' }]),
               '## Misconfigurations (IaC)',
-              table(misconfigs, [
-                { h: 'Severity', k: 'severity' }, { h: 'ID', k: 'id' },
-                { h: 'Title', k: 'title' }, { h: 'Target', k: 'target' },
-              ]),
+              table(misconfigs, [{ h: 'Severity', k: 'severity' }, { h: 'Due', k: 'due' }, { h: 'ID', k: 'id' }, { h: 'Title', k: 'title' }, { h: 'Target', k: 'target' }]),
               '## Secrets',
-              table(secrets, [
-                { h: 'Severity', k: 'severity' }, { h: 'Rule', k: 'rule' },
-                { h: 'Target', k: 'target' }, { h: 'Line', k: 'line' },
-              ]),
+              table(secrets, [{ h: 'Severity', k: 'severity' }, { h: 'Due', k: 'due' }, { h: 'Rule', k: 'rule' }, { h: 'Target', k: 'target' }, { h: 'Line', k: 'line' }]),
+              '## Container image coverage',
+              covTable,
               '',
-              'This issue is auto-updated on every scan and auto-closed when clean. A coding agent should fix findings on a branch and open a PR; do not edit this issue body by hand.',
+              'This issue is auto-updated on every default-branch scan and auto-closed when clean. Fix findings on a branch and open a PR; do not edit this issue body by hand.',
+              sla.marker,
             ].join('\n');
 
             if (trackingIssue) {
-              await github.rest.issues.update({
-                owner, repo, issue_number: trackingIssue.number,
-                body, state: 'open', labels: labelNames,
-              });
+              await github.rest.issues.update({ owner, repo, issue_number: trackingIssue.number, body, state: 'open', labels: labelNames });
               core.info(`Updated issue #${trackingIssue.number}`);
             } else {
-              const created = await github.rest.issues.create({
-                owner, repo, title, body, labels: labelNames,
-              });
+              const created = await github.rest.issues.create({ owner, repo, title, body, labels: labelNames, assignees: ['dr-danny'] }).catch(() => github.rest.issues.create({ owner, repo, title, body, labels: labelNames }));
               core.info(`Created issue #${created.data.number}`);
             }
